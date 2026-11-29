@@ -1,5 +1,7 @@
 package com.example.lensmind.control;
 
+import java.util.List;
+
 /** C 成员接入真实设备时实现此接口。坐标按未镜像预览，步长单位由适配器定义。 */
 public interface DeviceGateway {
     DeviceStatus status();
@@ -8,10 +10,10 @@ public interface DeviceGateway {
     DeviceStatus stop();
 
     record DeviceStatus(String mode, boolean connected, String state, int x, int y, String message,
-                        DeviceFrame frame, So101View so101, Boolean torqueHeld) {
+                        DeviceFrame frame, So101View so101, Boolean torqueHeld, List<String> directions, String motionRevision, Boolean torqueOwned) {
         public DeviceStatus(String mode, boolean connected, String state, int x, int y, String message,
                             DeviceFrame frame, So101View so101) {
-            this(mode, connected, state, x, y, message, frame, so101, null);
+            this(mode, connected, state, x, y, message, frame, so101, null, null, null, null);
         }
         public DeviceStatus(String mode, boolean connected, String state, int x, int y, String message,
                             DeviceFrame frame) {

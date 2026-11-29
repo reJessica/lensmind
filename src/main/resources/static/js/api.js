@@ -6,9 +6,9 @@ class DeviceRequestError extends Error {
   }
 }
 
-async function request(path, body) {
+async function request(path, body, timeout = 4000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
+  const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const response = await fetch(`/api/device/${path}`, {
       method: body === undefined ? 'GET' : 'POST',
@@ -34,7 +34,7 @@ async function request(path, body) {
 
 export const deviceApi = {
   status: () => request('status'),
-  move: (direction, step = 1, source) => request('move', { direction, step, source }),
+  move: (direction, step = 1, source) => request('move', { direction, step, source }, 26000),
   arm: () => request('arm', {}),
   release: () => request('release', { supported: true }),
   home: () => request('home', {}),

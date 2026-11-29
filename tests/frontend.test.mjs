@@ -1,7 +1,7 @@
 // 可选开发检查：Node.js 20+，无第三方依赖，不参与页面运行。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isSpokenShutter, parseCommand, spokenYawDirection } from '../src/main/resources/static/js/commands.js';
+import { cameraCenterTarget, isSpokenShutter, parseCommand, spokenPitchDirection, spokenPitchThenYaw, spokenYawDirection } from '../src/main/resources/static/js/commands.js';
 import { cropRect, cropRegion, renderCrop, resizeCrop } from '../src/main/resources/static/js/crop.js';
 import { capturePositionHint, composeAdvice, createVisionTracker, cropVisionFrame, fitFrame } from '../src/main/resources/static/js/vision.js';
 import { encodeWav } from '../src/main/resources/static/js/ai-client.js';
@@ -287,8 +287,33 @@ test('损坏或不可访问的设置存储不阻止启动，参数使用有效�
 test('实机语音只识别直接的单步转向口令', () => {
   assert.equal(spokenYawDirection('相机向左转一点。'), 'LEFT');
   assert.equal(spokenYawDirection('请镜头往右微转一下！'), 'RIGHT');
+  assert.equal(spokenYawDirection('帮我让机械臂左转来拍摄我居中的画面'), 'LEFT');
+  assert.equal(spokenYawDirection('請把鏡頭往右轉一點，讓我居中。'), 'RIGHT');
+  for (const phrase of ['让我走到画面中间', '我能不能让镜头左转', '相机左转然后拍照', '相机左转再右转让我居中']) {
+    assert.equal(spokenYawDirection(phrase), null);
+  }
   for (const phrase of ['不要向左转', '如果相机向左转一点', '相机向左转一点然后向右转', '相机向右转一点？', '相机往前']) {
     assert.equal(spokenYawDirection(phrase), null);
+  }
+});
+
+test('根据人物居中目标规划方向，不把显式方向或问句交给取景规划', () => {
+  assert.deepEqual(cameraCenterTarget('把人物2移到中间。'), { id: 2 });
+  assert.deepEqual(cameraCenterTarget('把人物2移到右三分线'), { id: 2, composition: 'right' });
+  assert.deepEqual(cameraCenterTarget('用镜头让我居中'), { id: null });
+  assert.equal(cameraCenterTarget('镜头向左转让人物2居中'), null);
+  assert.equal(cameraCenterTarget('可以让我居中吗？'), null);
+});
+
+test('实机语音识别明确的腕部俯仰口令', () => {
+  assert.equal(spokenPitchDirection('镜头抬头一点'), 'PITCH_UP');
+  assert.equal(spokenPitchDirection('镜头向上'), 'PITCH_UP');
+  assert.deepEqual(spokenPitchThenYaw('先镜头向上，再向左转'), ['PITCH_UP', 'LEFT']);
+  assert.equal(spokenPitchThenYaw('先镜头向左转，再镜头低头'), null);
+  assert.equal(spokenPitchDirection('让相机往下一点'), 'PITCH_DOWN');
+  assert.equal(spokenPitchDirection('請把鏡頭往下轉一下'), 'PITCH_DOWN');
+  for (const phrase of ['抬头一点', '镜头向上移', '假如镜头抬头一点', '镜头低头？', '镜头抬头再低头']) {
+    assert.equal(spokenPitchDirection(phrase), null);
   }
 });
 

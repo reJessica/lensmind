@@ -1,9 +1,9 @@
 import { calibrationApi, deviceApi } from './api.js';
 import { attachDrag, clamp, CROP_RATIOS, cropRatioLabel, cropRegion, MAX_ZOOM, MIN_ZOOM, positionRegion, renderCrop } from './crop.js';
-import { isSpokenShutter, parseCommand, spokenYawDirection } from './commands.js';
-import { capturePositionHint, COMPOSITION_X, composeAdvice, compositionRegions, cropVisionFrame, fitFrame, liveCompositionCue, pendingPersonTarget, startVision } from './vision.js';
+import { cameraCenterTarget, isSpokenShutter, parseCommand, spokenPitchDirection, spokenPitchThenYaw, spokenYawDirection } from './commands.js';
+import { capturePositionHint, COMPOSITION_X, composeAdvice, compositionRegions, cropVisionFrame, fitFrame, liveCompositionCue, MAX_FRAME_AGE, pendingPersonTarget, startVision } from './vision.js';
 import { gridLabel } from './grid.js';
-import { isAiCommand, setupAi } from './ai.js';
+import { cameraFramingRequested, isAiCommand, setupAi } from './ai.js';
 import { createVoiceGuide } from './voice.js';
 import { setupSettings } from './settings.js';
 import { setupCloudSpeech } from './cloud-speech.js';
@@ -19,14 +19,14 @@ const stopButtons = document.querySelectorAll('[data-stop]');
 const state = {
   device: null, online: false, stopped: false, stopPhase: null, stopIssue: '', stopResetConfirmed: false,
   deviceAction: null, capturePending: false, releasePending: false,
-  calibration: null, calibrationPending: false, neutralRevision: null, wristCamera: '',
+  calibration: null, calibrationPending: false, neutralRevision: null, armError: '', armPending: false, wristCamera: '',
   epoch: 0, timer: null, stream: null, cameraPending: false, cameraRequest: 0, cameraError: '', animation: null,
   page: null, captureMode: 'assisted',
   composition: 'center', framing: 'any', sceneTarget: null,
   crop: { ratio: '3:4', zoom: 1.15, cx: .5, cy: .48 },
   photos: [], selected: null, draft: null, undo: [],
   guide: -1, guidePending: false, guidanceRequested: false, vision: null, stopVision: null,
-  selectedPerson: null, peopleTargets: new Map(),
+  selectedPerson: null, peopleTargets: new Map(), autoCenter: null, pendingFraming: null,
 };
 const positionLabels = { center: '居中', left: '左三分', right: '右三分' };
 const framingLabels = { any: '不限景别', half: '半身', full: '全身' };
@@ -36,7 +36,7 @@ function cameraCropSource() {
   return { source: video, x: crop.x * video.videoWidth, y: crop.y * video.videoHeight,
     width: crop.width * video.videoWidth, height: crop.height * video.videoHeight };
 }
-const ai = setupAi(cameraCropSource, receiveAdvice);
+const ai = setupAi(cameraCropSource, receiveAdvice, routeCameraGoal);
 const cloud = setupCloudSpeech();
 const speechHandlers = {
   onState: showMicrophoneStatus,
@@ -111,6 +111,7 @@ function showPage(focus = true) {
   state.page = page;
   if (page !== 'gallery') $('photo-dialog').close();
   if (leavingStudio) {
+    if (state.autoCenter) stopAll();
     cancelCapture();
     speech.stop();
     setVoiceEnabled(false);
@@ -214,7 +215,7 @@ function updateDevice(device) {
 function updateAvailability() {
   renderStopButtons();
   settings.updateDevice(state.device, state.online);
-  const captureBlocked = state.page !== 'studio' || !state.online || Boolean(state.stopped || state.stopPhase || state.deviceAction || state.capturePending || state.cameraPending);
+  const captureBlocked = state.page !== 'studio' || !state.online || Boolean(state.stopped || state.stopPhase || state.deviceAction || state.capturePending || state.cameraPending || state.autoCenter);
   const blocked = captureBlocked || state.guidePending;
   document.querySelectorAll('[data-direction]').forEach(button => { button.disabled = blocked; });
   document.querySelectorAll('button[data-capture-mode]').forEach(button => { button.disabled = state.capturePending; });
@@ -244,24 +245,35 @@ function updateAvailability() {
   $('so101-release').disabled = !state.online || realState !== 'STOPPED' || torqueHeld !== true
     || Boolean(state.stopPhase || state.deviceAction || state.releasePending);
   setText($('so101-torque-status'), state.releasePending ? '正在核验六轴卸力状态，请继续托稳。'
-    : realState === 'STOPPED' && torqueHeld === true ? '已停止，舵机仍保持姿态。托稳后可以卸力。'
+    : realState === 'STOPPED' && torqueHeld === true ? '已停止，至少一轴仍有保持力。托稳后可以卸力。'
     : realState === 'STOPPED' && torqueHeld === false ? '已停止，舵机已卸力。'
-    : realState === 'FAULT' || !state.online ? '暂未确认实机状态。'
+    : realState === 'STOPPED' ? '已锁定，暂未读到六轴保持力。'
+    : realState === 'FAULT' ? '实机故障，保持力尚未确认。请托稳并取消操控。'
+    : !state.online ? '暂未确认实机状态。'
     : '请先取消操控，等机械臂停稳。');
-  $('so101-arm').hidden = !['UNARMED', 'STOPPED'].includes(realState) || !state.neutralRevision;
-  setText($('so101-arm'), realState === 'STOPPED' ? '重新启用实机语音控制' : '启用实机语音控制（舵机上扭矩）');
-  $('so101-arm').disabled = cameraUnavailable || state.calibrationPending || Boolean(state.deviceAction || state.stopPhase);
-  $('so101-voice-status').hidden = state.device?.mode !== 'SO101' || !state.neutralRevision;
-  setText($('so101-voice-status'), state.device?.state === 'IDLE'
-    ? '打开麦克风后说「相机向左转一点」或「相机向右转一点」。'
-    : realState === 'UNARMED' ? '开启腕部摄像头。继续托稳机械臂，准备好后再启用语音控制。'
-    : realState === 'STOPPED' ? '如机械臂处于卸力状态，请托稳并保持中立位，再重新启用语音控制。'
-    : state.device?.message || '');
+  $('so101-arm').hidden = !state.wristCamera || !['UNARMED', 'STOPPED'].includes(realState);
+  $('so101-arm').disabled = !state.online || torqueHeld == null
+    || (torqueHeld === true && state.device?.torqueOwned === false) || cameraUnavailable || state.calibrationPending
+    || Boolean(state.deviceAction || state.stopPhase || state.capturePending || state.releasePending);
+  $('so101-voice-status').hidden = !state.wristCamera;
+  const armStatus = realState === 'FAULT' ? state.device.message || '实机控制端报告故障。'
+    : state.armError || (!state.online || !realState ? '等待实机控制服务连接。'
+    : realState === 'IDLE' ? (state.neutralRevision
+      ? state.device.directions?.includes('PITCH_UP')
+        ? '返回拍摄并打开麦克风。可以说「镜头左转」「镜头右转」「镜头抬头」或「镜头低头」。'
+        : '返回拍摄，打开麦克风后说「相机向左转一点」或「相机向右转一点」。'
+      : '机械臂已由控制端接管，请先停止后重新确认。')
+    : ['UNARMED', 'STOPPED'].includes(realState) ? (cameraUnavailable
+      ? '请先开启腕部摄像头。'
+      : '托稳机械臂并保持中立位，点击确认。等舵机进入保持状态后再松手。')
+    : state.device.message || '');
+  setText($('so101-voice-status'), armStatus);
   $('home-button').disabled = !state.online || Boolean(state.stopPhase || state.deviceAction || state.capturePending || state.guidePending);
   const hint = state.stopPhase === 'stopping' ? '正在停止并取消本次拍摄。'
     : state.stopPhase === 'resetting' ? '模拟机位正在复位，完成后可以继续拍。'
     : state.stopIssue ? `${state.stopIssue}。请检查控制服务，再点右上角的按钮重试。`
     : state.stopped ? (state.device?.mode === 'MOCK' ? '模拟机位已停止。点击「停止」可重新复位。' : '语音移动已锁定，可在「设置 → SO-101 机械臂」重新启用。')
+    : realState === 'FAULT' ? state.device.message || '实机控制端报告故障。'
     : !state.online ? '等控制服务连接后可拍摄。'
     : calibrationHint || cameraHint || armHint;
   setText($('capture-hint'), hint);
@@ -278,7 +290,10 @@ function realCaptureHint(device = state.device) {
 function calibrationCaptureHint() {
   if (!state.calibration) return '正在确认校准要求，请稍后再试。';
   if (!state.calibration.ready) return '请先在「设置 → SO-101 机械臂」完成并核验校准。';
-  if (state.calibration.required && !state.neutralRevision) return '请先在「设置 → SO-101 机械臂」点击「已保持中立位」。';
+  if (state.calibration.required && !state.neutralRevision) {
+    return state.wristCamera ? '请先在「设置 → SO-101 机械臂」确认中立位并启用语音控制。'
+      : '请先在「设置 → SO-101 机械臂」点击「已保持中立位」。';
+  }
   return '';
 }
 
@@ -286,6 +301,7 @@ function showCalibration(status) {
   const wasConfigured = Boolean(state.calibration);
   const previousCamera = state.wristCamera;
   if (status) state.wristCamera = status.wristCamera || '';
+  if (status?.revision !== state.calibration?.revision || status?.phase !== 'VERIFIED') state.armError = '';
   state.calibration = status;
   const phase = status?.phase;
   if (phase !== 'VERIFIED' || state.neutralRevision !== status.revision) state.neutralRevision = null;
@@ -294,9 +310,10 @@ function showCalibration(status) {
   setText($('calibration-start'), phase === 'VERIFIED' ? '重新校准' : '开始校准');
   $('calibration-steps').hidden = phase !== 'PENDING';
   $('neutral-position').hidden = phase !== 'VERIFIED';
-  $('neutral-position-confirm').hidden = Boolean(state.neutralRevision);
+  $('neutral-position-confirm').hidden = Boolean(state.wristCamera || state.neutralRevision);
   setText($('neutral-position-status'), state.neutralRevision
     ? '已确认中立位。调整好机位后，等机械臂停稳再拍摄。'
+    : state.wristCamera ? '准备接管时，请将机械臂托稳在采样中立位。'
     : '请手动将机械臂摆到中立位并保持。');
   setText($('calibration-status'), status?.message || '');
   setText($('calibration-command'), phase === 'PENDING' ? status.command : '');
@@ -592,6 +609,10 @@ function renderPeople() {
 function showVisionReading(analysis) {
   const previousStatus = state.vision?.status;
   state.vision = analysis;
+  if (state.pendingFraming && analysis?.sceneJpeg) {
+    const visible = new Set(visiblePeople().map(person => person.id));
+    for (const id of state.pendingFraming.validIds) if (!visible.has(id)) state.pendingFraming.validIds.delete(id);
+  }
   const labels = {
     loading: '正在加载人物检测', waiting: '等待新画面', empty: '未检测到人物',
     acquiring: '正在确认人物', reacquiring: '正在重新确认人物',
@@ -611,6 +632,10 @@ function showVisionReading(analysis) {
     const cropped = cropVisionFrame(analysis, liveCropRegion());
     voice.observe(liveCompositionCue(cropped, state.composition, state.peopleTargets, positionOptions()));
   } else voice.observe('');
+  if (state.autoCenter && analysis && (analysis.status === 'lost' || analysis.occluded?.includes(state.autoCenter.person))) {
+    notify('自动构图暂停：指定人物已离开画面。', true);
+    stopAll();
+  }
   if (analysis?.status === 'lost' && previousStatus !== 'lost') {
     if (state.device?.mode === 'SO101' && state.deviceAction) stopAll();
   }
@@ -707,6 +732,8 @@ function cancelCapture() {
 async function stopAll(cancelControl = false) {
   if (state.stopPhase) return;
   const pendingAction = state.deviceAction;
+  state.autoCenter = null;
+  const pendingArm = state.armPending && pendingAction;
   state.epoch++;
   state.stopPhase = 'stopping';
   state.stopIssue = '';
@@ -723,7 +750,9 @@ async function stopAll(cancelControl = false) {
   updateAvailability();
   // 停止请求独立直达控制端，不经过语音或构图逻辑。
   try {
-    const stopped = await deviceApi.stop();
+    let stopped = await deviceApi.stop();
+    // If the arm request completed after the first stop, lock it again.
+    if (pendingArm && (await pendingArm.catch(() => null))?.state === 'IDLE') stopped = await deviceApi.stop();
     if (!stopped.connected || stopped.state !== 'STOPPED') throw new Error('控制端未返回已停止状态');
     if (!await syncDevice(stopped, epoch)) return;
     if (stopped.mode !== 'MOCK' || stopped.so101) {
@@ -764,13 +793,16 @@ async function move(direction, source) {
     if (source !== 'voice') return notify('机位调整使用语音指令。', true);
     if (!state.neutralRevision || !state.stream) return notify('请先确认中立位并开启腕部摄像头。', true);
     if (state.device?.mode !== 'SO101') return notify('实机控制端尚未接入，语音指令未执行。', true);
+    if (state.device.state !== 'IDLE') return notify('请先启用实机语音控制并等待机械臂停稳。', true);
+    if (direction.startsWith('PITCH_') && !state.device.directions?.includes(direction)) return notify('当前采样尚未开启腕部俯仰。', true);
   }
-  if (!state.online || state.stopped || state.deviceAction || state.capturePending || state.guidePending) {
+  if (!state.online || state.stopped || state.deviceAction || state.capturePending || state.guidePending || state.autoCenter) {
     notify('当前不能调整机位，请等待拍摄、指导或复位完成。', true);
     return;
   }
   const epoch = ++state.epoch;
   voice.cancel();
+  if (state.wristCamera) ai.cancel('已收到机位微调口令。');
   state.stopResetConfirmed = false;
   const action = state.deviceAction = deviceApi.move(direction, 1, source);
   updateAvailability();
@@ -780,6 +812,11 @@ async function move(direction, source) {
     if (epoch !== state.epoch) return;
     if (!await syncDevice(device, epoch)) return;
     $('preview-state').textContent = device.so101 || device.mode === 'SO101' ? device.message : '模拟微调完成';
+    if (device.mode === 'SO101' && device.state === 'IDLE') {
+      const label = { LEFT: '左转', RIGHT: '右转', PITCH_UP: '抬头', PITCH_DOWN: '低头' }[direction];
+      notify(`已${label}微调一步。请看取景画面，确认构图后再说「拍照」。`);
+      return true;
+    }
   } catch (error) {
     if (epoch === state.epoch) { $('preview-state').textContent = '调整暂停'; notify(error.message, true); }
   } finally {
@@ -789,20 +826,34 @@ async function move(direction, source) {
 }
 
 async function armAtNeutral() {
-  if (!state.neutralRevision || !state.stream || video.readyState < 2 || !['UNARMED', 'STOPPED'].includes(state.device?.state) ||
-      state.deviceAction || state.stopPhase) return;
+  const calibration = state.calibration;
+  if (state.page !== 'settings' || calibration?.phase !== 'VERIFIED' || !calibration.revision
+      || $('so101-arm').hidden || $('so101-arm').disabled) return;
+  state.armError = '';
   const epoch = ++state.epoch;
+  state.armPending = true;
   const action = state.deviceAction = deviceApi.arm();
   updateAvailability();
   try {
     const device = await action;
-    if (epoch !== state.epoch || device.state !== 'IDLE') return;
+    if (epoch !== state.epoch) return;
+    if (!device.connected || device.mode !== 'SO101' || device.state !== 'IDLE' || device.torqueHeld !== true) {
+      throw new Error(device.message || '未确认舵机已保持，请继续托稳机械臂。');
+    }
+    state.neutralRevision = calibration.revision;
     state.stopped = false;
     state.stopIssue = '';
-    if (await syncDevice(device, epoch)) notify('已启用实机语音控制。返回拍摄页后打开麦克风。');
+    if (await syncDevice(device, epoch)) {
+      showCalibration(state.calibration);
+      notify('舵机已确认保持，语音控制已启用。返回拍摄页后打开麦克风。');
+    }
   } catch (error) {
-    if (epoch === state.epoch) notify(error.message, true);
+    if (epoch === state.epoch) {
+      state.armError = error.message;
+      notify(error.message, true);
+    }
   } finally {
+    state.armPending = false;
     state.deviceAction = null;
     updateAvailability();
   }
@@ -1144,11 +1195,158 @@ function zoomCrop(delta) {
   return true;
 }
 
+function cameraCenterReading(goal) {
+  const frame = state.vision;
+  if (!state.stream || !frame?.sceneJpeg || Date.now() - frame.timestamp > MAX_FRAME_AGE) {
+    throw new Error('等待腕部取景和人物检测更新后再试。');
+  }
+  const people = visiblePeople();
+  if (goal.id === null && people.length > 1) throw new Error('画面里有多个人，请指定人物编号。');
+  const person = goal.id === null ? people[0] : people.find(person => person.id === goal.id);
+  if (!person) throw new Error('取景中暂未检测到指定人物。');
+  const crop = liveCropRegion();
+  // Use the unclipped detection centre relative to the selected crop.
+  const position = { x: (person.position.x - crop.x) / crop.width, y: (person.position.y - crop.y) / crop.height };
+  if (!(position.x >= 0 && position.x <= 1 && position.y >= 0 && position.y <= 1)) {
+    throw new Error('指定人物的中心在当前裁剪框外，请扩大取景范围再试。');
+  }
+  return { frame, person: person.id, position };
+}
+
+async function planCameraCenter(goal) {
+  if (state.autoCenter) return notify('正在自动构图。说「停止」可取消。');
+  let run;
+  let yawSteps = 0;
+  const maxYawSteps = 30;
+  try {
+    let reading = cameraCenterReading(goal);
+    if (state.device?.mode !== 'SO101') return ai.planCenter(reading.frame, reading.position, goal.composition);
+    if (!state.online || state.stopped || !state.neutralRevision || state.device.state !== 'IDLE'
+        || !state.device.torqueHeld || !state.device.motionRevision || state.stopPhase
+        || state.deviceAction || state.capturePending || state.guidePending || document.hidden) {
+      return notify('请先在设置启用实机操控，等机械臂停稳后再试。');
+    }
+    // Pin this tracked subject and crop for the duration of the request.
+    run = state.autoCenter = { person: reading.person, crop: liveCropRegion() };
+    voice.cancel();
+    updateAvailability();
+    const maxSteps = 240;
+    const deadline = Date.now() + 300000;
+    const target = COMPOSITION_X[goal.composition ?? 'center'];
+    let noProgress = 0;
+    let yawOnly = true;
+    for (let step = 0; step < maxSteps && Date.now() < deadline; step++) {
+      if (state.autoCenter !== run) return;
+      const crop = liveCropRegion();
+      if (Object.keys(run.crop).some(key => run.crop[key] !== crop[key])) throw new Error('画幅已变更，请重新下达构图指令。');
+      const distance = Math.hypot(reading.position.x - target, reading.position.y - .5);
+      const proposal = await ai.planCenter(reading.frame, reading.position, goal.composition, true);
+      if (!proposal || state.autoCenter !== run) return;
+      const { plan } = proposal.controlPlan;
+      if (!plan.actions.length) return notify(proposal.feedback);
+      const direction = plan.actions[0].direction;
+      const isYaw = direction === 'LEFT' || direction === 'RIGHT';
+      if (isYaw && yawSteps >= maxYawSteps) return notify('本次自动构图已完成 30 步左右微调。');
+      // The controller checks the frame age and motion revision again before moving.
+      const action = state.deviceAction = ai.executeCenter(plan.planId);
+      let result;
+      try { result = await action; }
+      finally { if (state.deviceAction === action) state.deviceAction = null; }
+      if (state.autoCenter !== run) return;
+      const stoppedAt = Date.now();
+      await syncDevice(result.device, state.epoch);
+      if (state.autoCenter !== run) return;
+      ai.showCenterExecution(result);
+      if (isYaw) yawSteps += 1;
+      const frameDeadline = Math.min(deadline, stoppedAt + 2300);
+      while (state.autoCenter === run && !(state.vision?.timestamp > stoppedAt) && Date.now() < frameDeadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (state.autoCenter !== run) return;
+      if (!(state.vision?.timestamp > stoppedAt)) throw new Error('动作后未收到新取景，自动构图已结束。');
+      reading = cameraCenterReading({ id: run.person });
+      const nextDistance = Math.hypot(reading.position.x - target, reading.position.y - .5);
+      if (nextDistance < distance - .001) {
+        noProgress = 0;
+        yawOnly = true;
+        continue;
+      }
+      noProgress += 1;
+      yawOnly = yawOnly && isYaw;
+      if (!yawOnly && noProgress >= 4) {
+        throw new Error(`含俯仰的连续 4 步微调未改善构图，已结束自动调整。`);
+      }
+    }
+    notify(Date.now() >= deadline ? '本次自动构图已达 5 分钟时限。' : '本次自动构图已达 240 步上限。');
+  } catch (error) {
+    if (!run || state.autoCenter === run) {
+      if (run && error.status !== 409) await stopAll();
+      const message = yawSteps ? '已完成 ' + yawSteps + ' 步左右微调。' + error.message : error.message;
+      notify(message, true);
+    }
+  } finally {
+    if (run && state.autoCenter === run) {
+      state.autoCenter = null;
+      updateAvailability();
+    }
+  }
+}
+
+async function planCameraFromPrompt(text, fallback) {
+  if (state.pendingFraming || state.autoCenter) {
+    return notify('正在处理构图需求。可以说「停止」取消。');
+  }
+  const frame = state.vision;
+  if (!state.stream || !frame?.sceneJpeg || Date.now() - frame.timestamp > MAX_FRAME_AGE) {
+    return notify('正在等待实时取景和人物检测，请等人物框出现后重试。');
+  }
+  if (!ai.connected) {
+    if (fallback) return planCameraCenter(fallback);
+    return notify('请在设置连接摄影模型，以识别这条构图需求。');
+  }
+  const people = visiblePeople().map(({ id, person }) => ({
+    id, x: person.x, y: person.y, width: person.width, height: person.height,
+  }));
+  if (!people.length) return notify('取景中暂未检测到人物。');
+  const epoch = state.epoch;
+  const cameraRequest = state.cameraRequest;
+  const pinnedIds = people.map(person => person.id);
+  const pending = state.pendingFraming = { pinnedIds, validIds: new Set(pinnedIds) };
+  try {
+    const goal = await ai.resolveFraming(text, frame, people);
+    if (goal === undefined || state.epoch !== epoch || state.cameraRequest !== cameraRequest || state.page !== 'studio' || document.hidden) return;
+    if (!goal) return notify('还不能确认要拍的人物或构图位置。');
+    if (!pending.validIds.has(goal.id)) return notify('要拍的人已离开取景，请重新下达构图需求。');
+    return planCameraCenter(goal);
+  } catch (error) {
+    if (state.epoch === epoch && state.page === 'studio') notify(error.message, true);
+  } finally {
+    if (state.pendingFraming === pending) state.pendingFraming = null;
+  }
+}
+
+function routeCameraGoal(text) {
+  if (state.page !== 'studio' || !(state.wristCamera || state.device?.so101)) return false;
+  const localGoal = cameraCenterTarget(text);
+  if (!localGoal && !cameraFramingRequested(text)) return false;
+  void planCameraFromPrompt(text, localGoal);
+  return true;
+}
+
 function runCommand(text, source) {
   if (state.page !== 'studio' || !text.trim()) return;
   syncVoicePreference();
-  if (source === 'voice' && state.wristCamera && !ai.connected) {
-    const direction = spokenYawDirection(text);
+  if (source === 'voice' && state.wristCamera) {
+    const sequence = spokenPitchThenYaw(text);
+    if (sequence) {
+      const firstEpoch = state.epoch + 1;
+      return move(sequence[0], source).then(stopped => {
+        if (stopped && state.epoch === firstEpoch && state.page === 'studio' && !document.hidden) {
+          return move(sequence[1], source);
+        }
+      });
+    }
+    const direction = spokenYawDirection(text) || spokenPitchDirection(text);
     if (direction) return move(direction, source);
   }
   const command = parseCommand(text, { depthMovement: Boolean(state.device?.so101 || state.wristCamera) });
@@ -1156,7 +1354,8 @@ function runCommand(text, source) {
   const question = /[?？]|怎么|如何|能不能|为什么|什么时候|什么样|是什么/.test(text);
   const directControl = directShutter || command.type === 'GUIDE_DONE' || (!question && (command.type === 'STOP' || !ai.connected && ['MOVE', 'HOME', 'CAMERA_DISTANCE'].includes(command.type)));
   if (directControl) return executeCommand(command, text, source);
-  const localRequest = !question && !isAiCommand(text, command.type) && ['POSITION_PEOPLE', 'POSITION_BODY',
+  if (routeCameraGoal(text)) return;
+  const localRequest = !question && !cameraFramingRequested(text) && !isAiCommand(text, command.type) && ['POSITION_PEOPLE', 'POSITION_BODY',
     'POSITION_HEAD', 'POSITION_SELECTED', 'SELECT_PERSON', 'CLEAR_HEAD_TARGET', 'ZOOM', 'COMPOSE', 'RATIO'].includes(command.type);
   if (ai.connected && !(command.type === 'GUIDE' && /预设|本地/.test(text))) {
     if (localRequest) executeCommand(command, text);
@@ -1351,7 +1550,8 @@ async function openCamera() {
     };
     showVisionReading({ status: 'loading', stable: false });
     state.stopVision = startVision(video, () => ({
-      composition: state.composition, framing: state.framing, pinnedIds: state.peopleTargets,
+      composition: state.composition, framing: state.framing,
+      pinnedIds: new Set([...state.peopleTargets.keys(), ...(state.pendingFraming?.pinnedIds ?? []), ...(state.autoCenter ? [state.autoCenter.person] : [])]),
       detectHeads: state.sceneTarget?.part === 'head' || [...state.peopleTargets.values()].some(target => target.part === 'head'),
     }), showVisionReading);
     draw();
@@ -1367,7 +1567,8 @@ async function openCamera() {
 }
 
 function releaseCamera(cameraMessage = '') {
-  if (state.stream && state.device?.mode === 'SO101' && ['IDLE', 'MOVING'].includes(state.device.state) && !state.stopped) {
+  if (state.autoCenter || state.armPending || (state.stream && state.device?.mode === 'SO101'
+      && ['IDLE', 'MOVING'].includes(state.device.state) && !state.stopped)) {
     stopAll();
   }
   state.cameraRequest++;
@@ -1444,7 +1645,8 @@ document.addEventListener('keydown', event => {
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { syncVoicePreference(); return; }
-  if (state.device?.mode === 'SO101' && ['IDLE', 'MOVING'].includes(state.device.state) && !state.stopped) stopAll();
+  if (state.autoCenter || state.armPending || (state.device?.mode === 'SO101'
+      && ['IDLE', 'MOVING'].includes(state.device.state) && !state.stopped)) stopAll();
   cancelCapture();
   const hadHandsFree = speech.handsFree;
   speech.stop(hadHandsFree ? '切到后台时已关闭语音。' : '');

@@ -1,4 +1,5 @@
 import { GRID_NAMES, gridLabel } from './grid.js';
+import { normalizeCommandText } from './commands.js';
 
 const $ = id => document.getElementById(id);
 const MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
@@ -65,6 +66,9 @@ function render(result) {
   const document = result.controlPlan;
   if (result.feedback || document) $('analysis-tools').open = true;
   $('ai-control-plan').hidden = !document;
+  const proposed = document?.plan.status === 'PROPOSED' && document.plan.actions?.length > 0;
+  $('ai-plan-status').textContent = document?.plan.executed === true ? '机械臂调整 JSON · 已执行'
+    : proposed ? '机械臂调整 JSON · 已生成，尚未执行' : '机械臂调整 JSON · 无动作';
   $('ai-plan-json').textContent = document ? JSON.stringify(document.plan, null, 2) : '';
   if (document) {
     $('ai-plan-download').href = document.downloadUrl;
@@ -83,11 +87,28 @@ export function isAiCommand(text, commandType) {
   return /背景|参考图|示例图/.test(text) || /(?:让|把|将)[^，。；]+(?:在|放到|放在|移到|安排到)[^，。；]*[格分]/.test(text);
 }
 
+export function cameraFramingRequested(text) {
+  const value = normalizeCommandText(text);
+  if (/停止|停下|急停|不要|不用|别|不许|不必|如果|假设|假如|为什么|原理|怎么操作|数字裁剪|走到|站到/.test(value)) return false;
+  const position = /居中|正中|中间|中間|中央|三分|画面(?:的)?(?:左|右)/.test(value);
+  return position && /相机|镜头|机位|机械臂|人物|被摄者|拍|构图|帮我|让|把|使|放|摆|安排|位于|移到|那位|那个人/.test(value);
+}
+
 function needsImage(text) {
+  if (cameraFramingRequested(text)) return true;
   return /画面|当前取景|背景|参考图|示例图|这张图|我的(?:姿势|表情|站位|动作)|帮我看|给我动作建议/.test(text);
 }
 
-export function setupAi(getScene, onAdvice) {
+function readFrameImage(frame) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('无法读取当前取景。'));
+    reader.readAsDataURL(frame.sceneJpeg);
+  });
+}
+
+export function setupAi(getScene, onAdvice, onAnalyzeGoal) {
   const connectionStatus = $('ai-connection-status');
   const status = $('ai-status');
   const tools = $('analysis-tools');
@@ -237,6 +258,73 @@ export function setupAi(getScene, onAdvice) {
     status.textContent = '已移除参考图。';
   });
 
+  async function planCenter(frame, position, composition = "center", automatic = false) {
+    cancel('');
+    const active = { controller: new AbortController(), sceneOnly: true };
+    pending = active;
+    updateAnalyze();
+    tools.open = true;
+    $('ai-result').hidden = true;
+    status.textContent = '正在根据取景生成机位计划…';
+    try {
+      const scene = await readFrameImage(frame);
+      if (pending !== active) return;
+      const result = await request('control-plans/center', 'POST', {
+        scene, frameId: frame.frameId, frameCapturedAt: frame.timestamp, x: position.x, y: position.y, composition,
+      }, active.controller.signal);
+      if (pending !== active) return;
+      resultUsesScene = true;
+      render(result);
+      if (!automatic) onAdvice(result, { pose: false, applySettings: false, cropChanged: false, sceneChanged: false });
+      status.textContent = '计划使用本次检测的取景帧。';
+      return result;
+    } catch (error) {
+      if (pending === active) {
+        status.textContent = error.message;
+        if (automatic) throw error;
+      }
+    } finally {
+      if (pending === active) {
+        pending = null;
+        updateAnalyze();
+      }
+    }
+  }
+
+  async function resolveFraming(prompt, frame, people) {
+    if (!connection) throw new Error('请先连接摄影模型，再使用自然语言调整构图。');
+    cancel('');
+    const active = { controller: new AbortController(), sceneOnly: true };
+    pending = active;
+    const selectedConnection = connection;
+    updateAnalyze();
+    tools.open = true;
+    $('ai-result').hidden = true;
+    status.textContent = '摄影模型正在识别要拍的人物和目标位置…';
+    const timeout = setTimeout(() => active.controller.abort(), 20000);
+    try {
+      const scene = await readFrameImage(frame);
+      if (pending !== active) return undefined;
+      const result = await request('framing-intent', 'POST', {
+        connectionId: selectedConnection.id, prompt, scene, people,
+      }, active.controller.signal);
+      if (pending !== active || connection !== selectedConnection) return undefined;
+      status.textContent = result.resolved ? '已识别构图目标，正在依据新取景判断方向。'
+        : '暂未确认要拍的人物或位置，请描述是哪一位和想要的构图。';
+      return result.resolved ? { id: result.personId, composition: result.composition } : null;
+    } catch (error) {
+      if (pending !== active) return undefined;
+      status.textContent = error.name === 'AbortError' ? '摄影模型识别超时，本次未开始调整。' : error.message;
+      throw new Error(status.textContent);
+    } finally {
+      clearTimeout(timeout);
+      if (pending === active) {
+        pending = null;
+        updateAnalyze();
+      }
+    }
+  }
+
   async function analyze(prompt, { assistant = false, pose = false, localRequest = false } = {}) {
     if (!assistant || pose) tools.open = true;
     if (pending) cancel('正在处理最新一条指令…');
@@ -292,7 +380,10 @@ export function setupAi(getScene, onAdvice) {
     }
   }
 
-  $('ai-analyze').addEventListener('click', () => analyze($('command-input').value.trim()));
+  $('ai-analyze').addEventListener('click', () => {
+    const prompt = $('command-input').value.trim();
+    if (!onAnalyzeGoal?.(prompt)) analyze(prompt);
+  });
   refreshConnection();
   return {
     cancel,
@@ -310,5 +401,12 @@ export function setupAi(getScene, onAdvice) {
       }
     },
     command: analyze,
+    planCenter,
+    resolveFraming,
+    executeCenter: id => request("control-plans/" + id + "/execute", "POST", {}, AbortSignal.timeout(26000)),
+    showCenterExecution(result) {
+      const feedback = '控制端已确认完成这一步微调。';
+      render({ feedback, steps: [], observations: [], targets: [], controlPlan: result.controlPlan });
+    },
   };
 }

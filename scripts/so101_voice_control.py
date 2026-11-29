@@ -8,10 +8,14 @@ import json
 import os
 from pathlib import Path
 from threading import Lock
-from time import monotonic, sleep
+from time import monotonic, sleep, time
+from uuid import uuid4
 
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from sample_so101_yaw import YAW, check_yaw, read_pose
+from sample_so101_yaw import (AXIS_ISOLATION_TICKS, PITCH, YAW,
+                              check_axis, check_combined_center, check_combined_endpoint, check_yaw, read_pose)
+
+MOTION_AXES = {"LEFT": YAW, "RIGHT": YAW, "PITCH_UP": PITCH, "PITCH_DOWN": PITCH}
 
 
 class Rejected(ValueError):
@@ -20,9 +24,14 @@ class Rejected(ValueError):
 
 class YawControl:
     STEP = 6
+    FOUR_WAY_YAW_STEP = 18
     VELOCITY = 35
     ACCELERATION = 5
     TOLERANCE = 3
+    YAW_STALL_TOLERANCE = 8
+    YAW_PARTIAL_MIN_PROGRESS = 10
+    YAW_STILL_READS = 3
+    MOVE_TIMEOUT = 20.0
     NEUTRAL_POSTURE_TOLERANCE = 24
     NEUTRAL_YAW_TOLERANCE = 12
     POSTURE_LABELS = {
@@ -34,18 +43,57 @@ class YawControl:
         self.arm = arm
         self.bus = arm.bus
         self.neutral = poses["neutral"]
-        for pose in (self.neutral, poses["left"], poses["right"]):
+        self.four_way = poses.get("profile_version") == 2
+        samples = {"LEFT": poses["left"], "RIGHT": poses["right"]}
+        if self.four_way:
+            samples.update(PITCH_UP=poses["up"], PITCH_DOWN=poses["down"])
+        for pose in (self.neutral, *samples.values()):
             if pose.keys() != arm.calibration.keys() or any(
                 type(value) is not int or not arm.calibration[joint].range_min <= value <= arm.calibration[joint].range_max
                 for joint, value in pose.items()
             ):
                 raise ValueError("采样数据不在六轴校准范围内")
-        self.directions = {key: check_yaw(self.neutral, poses[key.lower()]) for key in ("LEFT", "RIGHT")}
-        if self.directions["LEFT"] * self.directions["RIGHT"] >= 0:
-            raise ValueError("左右示范必须在中立位两侧")
-        self.low, self.high = sorted(poses[key][YAW] for key in ("left", "right"))
+        self.directions = {
+            direction: check_axis(self.neutral, pose, MOTION_AXES[direction]) if self.four_way
+            else check_yaw(self.neutral, pose) for direction, pose in samples.items()
+        }
+        pairs = {YAW: ("LEFT", "RIGHT")}
+        if self.four_way:
+            pairs[PITCH] = ("PITCH_UP", "PITCH_DOWN")
+        self.limits = {}
+        for axis, (first, second) in pairs.items():
+            if self.directions[first] * self.directions[second] >= 0:
+                raise ValueError("同一关节的两个示范必须在中立位两侧")
+            self.limits[axis] = sorted((samples[first][axis], samples[second][axis]))
+        shared_rows = {}
+        combined = poses.get("combined_yaw")
+        if combined is not None:
+            if not self.four_way or not isinstance(combined, dict) or set(combined) != {"up", "down"}:
+                raise ValueError("组合补采必须包含抬头和低头两组完整记录")
+            for key, row in combined.items():
+                if not isinstance(row, dict) or set(row) != {"center", "left", "right"}:
+                    raise ValueError("组合补采缺少中间或左右边界")
+                for pose in row.values():
+                    if any(type(value) is not int for value in pose.values()):
+                        raise ValueError("组合采样必须使用编码器整数刻度")
+                    self.check_calibrated_pose(pose)
+                check_combined_center(poses, row["center"], key)
+                check_combined_endpoint(poses, row["center"], row["left"], "left")
+                check_combined_endpoint(poses, row["center"], row["right"], "right")
+                low, high = sorted((row["left"][YAW], row["right"][YAW]))
+                shared_rows[row["center"][PITCH]] = (low, high)
+        self.shared_yaw = None
+        self.shared_pitch = None
+        if shared_rows:
+            low = max(self.limits[YAW][0], *(boundary[0] for boundary in shared_rows.values()))
+            high = min(self.limits[YAW][1], *(boundary[1] for boundary in shared_rows.values()))
+            if not low < self.neutral[YAW] < high:
+                raise ValueError("组合补采的共用左右范围未覆盖底座中立位")
+            self.shared_yaw = (low, high)
+            self.shared_pitch = (min(shared_rows), max(shared_rows))
         self.lock = Lock()
         self.state = "UNARMED"
+        self.motion_revision = uuid4().hex
         self.holding = False
         self.restored_hold = False
         self.fault_reason = ""
@@ -54,6 +102,9 @@ class YawControl:
     def status(self):
         return {"mode": "SO101", "connected": self.state != "FAULT", "state": self.state,
                 "torqueHeld": self.holding if self.state != "FAULT" else None,
+                "torqueOwned": self.holding and not self.restored_hold if self.state != "FAULT" else None,
+                "directions": list(self.directions),
+                "motionRevision": self.motion_revision,
                 "x": 0, "y": 0, "message": {"UNARMED": "等待启用实机语音控制", "IDLE": "机械臂已停稳",
                     "MOVING": "机械臂正在微调", "STOPPED": "已停止，语音移动已锁定",
                     "FAULT": self.fault_reason or "实机状态异常，请现场确认"}.get(self.state, "")}
@@ -69,7 +120,38 @@ class YawControl:
                         raise Rejected("至少一轴舵机失去保持力")
                 except Exception as error:
                     self.record_fault(error)
+            if self.state in ("STOPPED", "UNARMED"):
+                return self.stopped_status()
             return self.status()
+
+    def stopped_status(self):
+        status = self.status()
+        try:
+            torque = self.read_each("Torque_Enable")
+        except Exception as error:
+            print(f"保持力读取失败：{error}", flush=True)
+            return {**status, "torqueHeld": None, "torqueOwned": None, "message": "已锁定，暂未读到六轴保持力"}
+        held = any(torque.values())
+        owned = held and all(torque.values()) and self.holding and not self.restored_hold
+        if not all(torque.values()):
+            self.holding = False
+        if held and not owned:
+            return {**status, "torqueHeld": True, "torqueOwned": False,
+                    "message": "已锁定，部分或全部舵机仍有保持力，请托稳后确认卸力"}
+        return {**status, "torqueHeld": held, "torqueOwned": owned}
+
+    def yaw_diagnostics(self):
+        with self.lock:
+            if self.state != "STOPPED":
+                raise Rejected("只在停止锁定时读取底座诊断信息")
+            registers = {
+                "goalPosition": "Goal_Position",
+                "presentPosition": "Present_Position",
+                "cwDeadZone": "CW_Dead_Zone",
+                "ccwDeadZone": "CCW_Dead_Zone",
+            }
+            return {key: self.bus.read(register, YAW, normalize=False, num_retry=2)
+                    for key, register in registers.items()}
 
     def record_fault(self, error):
         self.fault_reason = str(error)
@@ -85,9 +167,20 @@ class YawControl:
 
     def check_workspace(self, pose):
         self.check_calibrated_pose(pose)
-        if not self.low <= pose[YAW] <= self.high:
-            raise Rejected("底座转向已超出本次采样的左右范围")
-        difference, joint = max((abs(pose[joint] - self.neutral[joint]), joint) for joint in self.POSTURE_LABELS)
+        for axis, (low, high) in self.limits.items():
+            if not low <= pose[axis] <= high:
+                label = "底座转向" if axis == YAW else "腕部俯仰"
+                raise Rejected(f"{label}已超出本次采样范围")
+        if self.four_way and all(abs(pose[joint] - self.neutral[joint]) > AXIS_ISOLATION_TICKS for joint in (YAW, PITCH)):
+            yaw = pose[YAW]
+            pitch = pose[PITCH]
+            supported = (self.shared_pitch is not None and self.shared_yaw is not None
+                         and self.shared_pitch[0] <= pitch <= self.shared_pitch[1]
+                         and self.shared_yaw[0] <= yaw <= self.shared_yaw[1])
+            if not supported:
+                raise Rejected("当前俯仰角或左右位置超出组合补采范围，请先把底座调回中立位附近")
+        difference, joint = max((abs(pose[joint] - self.neutral[joint]), joint)
+                                for joint in self.POSTURE_LABELS if joint not in self.limits)
         if difference > self.NEUTRAL_POSTURE_TOLERANCE:
             raise Rejected(
                 f"{self.POSTURE_LABELS[joint]}偏离中立位 {difference} 刻度"
@@ -112,10 +205,23 @@ class YawControl:
             degrees = abs(offset) * 360 / 4096
             raise Rejected(f"底座朝向偏离中立位，请托稳后手动向{correction}微转约 {degrees:.1f}°")
 
+    def check_takeover_neutral(self, pose):
+        self.check_neutral_yaw(pose)
+        if not self.four_way:
+            return
+        offset = pose[PITCH] - self.neutral[PITCH]
+        if abs(offset) > AXIS_ISOLATION_TICKS:
+            correction = "低头" if offset * self.directions["PITCH_UP"] > 0 else "抬头"
+            degrees = abs(offset) * 360 / 4096
+            raise Rejected(f"腕部俯仰偏离中立位，请托稳后只调腕部，让镜头{correction}约 {degrees:.1f}°，再确认中立位")
+
     def resume_at_rest(self):
         pose = read_pose(self.arm)
+        self.check_calibrated_pose(pose)
+        if not self.holding:
+            self.check_takeover_neutral(pose)
         self.check_workspace(pose)
-        torque = self.read_feedback("Torque_Enable")
+        torque = self.read_each("Torque_Enable")
         if self.holding:
             goals = self.read_feedback("Goal_Position")
             if not all(torque.values()) or any(self.read_feedback("Moving").values()) or any(
@@ -124,15 +230,14 @@ class YawControl:
                 raise Rejected("机械臂未确认保持当前位置，语音移动仍锁定")
             self.state = "IDLE"
             return self.status()
-        self.check_neutral_yaw(pose)
         if any(torque.values()):
-            raise Rejected("舵机已有保持力，请检查是否由其他程序接管")
+            raise Rejected("仍检测到舵机有保持力。请托稳机械臂，取消操控后确认卸力")
         if any(self.read_feedback("Operating_Mode").values()):
             raise Rejected("舵机未处于位置模式，请核对校准")
         self.configure_motion()
         fresh_pose = read_pose(self.arm)
         self.check_workspace(fresh_pose)
-        self.check_neutral_yaw(fresh_pose)
+        self.check_takeover_neutral(fresh_pose)
         if any(abs(value - pose[joint]) > 2 for joint, value in fresh_pose.items()):
             raise Rejected("姿态已变化，请托稳后重试")
         if any(self.read_each("Torque_Enable").values()):
@@ -153,6 +258,21 @@ class YawControl:
             self.record_fault(error)
             raise
         self.holding = True
+        self.state = "STOPPED"
+        try:
+            held_pose = read_pose(self.arm)
+            self.check_workspace(held_pose)
+            self.check_takeover_neutral(held_pose)
+            if any(self.read_feedback("Moving").values()):
+                raise Rejected("舵机接管后尚未停稳")
+            if not all(self.read_each("Torque_Enable").values()):
+                raise RuntimeError("接管后无法确认六轴舵机保持")
+        except ValueError as error:
+            self.restored_hold = True
+            raise Rejected(f"接管后姿态未通过核验：{error}。请继续托稳，停稳后确认卸力。") from error
+        except Exception as error:
+            self.record_fault(error)
+            raise
         self.state = "IDLE"
         return self.status()
 
@@ -190,8 +310,9 @@ class YawControl:
 
     def stop(self):
         with self.lock:
+            self.motion_revision = uuid4().hex
             if self.state == "STOPPED":
-                return self.status()
+                return self.stopped_status()
             self.state = "STOPPING"
             if self.holding:
                 present = self.read_feedback("Present_Position")
@@ -207,8 +328,10 @@ class YawControl:
                     if monotonic() >= deadline:
                         raise RuntimeError("舵机未确认停稳")
                     sleep(0.04)
+            elif any(self.read_feedback("Moving").values()):
+                raise RuntimeError("未确认舵机停稳，请现场托稳并检查保持力")
             self.state = "STOPPED"
-            return self.status()
+            return self.stopped_status()
 
     def release_torque(self, supported):
         with self.lock:
@@ -227,23 +350,51 @@ class YawControl:
             self.restored_hold = False
             return self.status()
 
-    def move(self, direction, step):
+    def move(self, direction, step, revision=None, captured=None):
         with self.lock:
             if direction not in self.directions or type(step) is not int or step != 1:
-                raise Rejected("实机只接受一次向左或向右微转")
+                raise Rejected("只能发出本次采样已验证方向的一次微调")
             if self.state != "IDLE":
                 raise Rejected("实机未就绪或正在执行动作")
             pose = self.read_feedback("Present_Position")
             self.check_workspace(pose)
             if not all(self.read_feedback("Torque_Enable").values()):
                 raise RuntimeError("舵机未保持当前姿态")
+            axis = MOTION_AXES[direction]
+            if axis == PITCH and self.shared_yaw is not None and abs(pose[YAW] - self.neutral[YAW]) > AXIS_ISOLATION_TICKS:
+                raise Rejected("请先把底座转回中立位附近，再调整腕部俯仰")
             sign = 1 if self.directions[direction] > 0 else -1
-            target = pose[YAW] + sign * self.STEP
-            if not self.low <= target <= self.high:
-                raise Rejected("已到本次示范的转向边界")
-            self.bus.write("Goal_Position", YAW, target, normalize=False)
+            four_way_yaw = self.four_way and axis == YAW
+            ticks = self.FOUR_WAY_YAW_STEP if four_way_yaw else self.STEP
+            start = pose[axis]
+            target = start + sign * ticks
+            if four_way_yaw:
+                pitch = pose[PITCH]
+                yaw_limits = self.limits[YAW]
+                if (abs(pitch - self.neutral[PITCH]) > AXIS_ISOLATION_TICKS
+                        and self.shared_pitch is not None
+                        and self.shared_pitch[0] <= pitch <= self.shared_pitch[1]):
+                    yaw_limits = self.shared_yaw
+                target = max(yaw_limits[0], min(target, yaw_limits[1]))
+                if sign * (target - start) <= 0:
+                    raise Rejected("已到本次姿势的底座转向边界")
+            self.check_workspace({**pose, axis: target})
+            if revision is not None or captured is not None:
+                now = int(time() * 1000)
+                if revision != self.motion_revision or type(captured) is not int or not 0 <= now - captured <= 1500:
+                    raise Rejected("取景计划已过期或控制状态已变化，请重新下达指令")
+            self.motion_revision = uuid4().hex
+            self.bus.write("Goal_Position", axis, target, normalize=False)
             self.state = "MOVING"
-        deadline = monotonic() + 0.9
+            goal_readback = self.bus.read("Goal_Position", axis, normalize=False, num_retry=2)
+            print(f"微调目标读回：方向={direction} 关节={axis} 请求={target} 实际目标={goal_readback}", flush=True)
+            if goal_readback != target:
+                raise Rejected(f"舵机目标写入未确认：请求 {target}，读回 {goal_readback}")
+        deadline = monotonic() + self.MOVE_TIMEOUT
+        pose = None
+        moving = {}
+        still_reads = 0
+        previous_position = None
         while monotonic() < deadline:
             sleep(0.05)
             with self.lock:
@@ -252,11 +403,34 @@ class YawControl:
                 pose = self.read_feedback("Present_Position")
                 moving = self.read_feedback("Moving")
                 self.check_workspace(pose)
-                if not any(moving.values()) and abs(pose[YAW] - target) <= self.TOLERANCE:
+                position = pose[axis]
+                remaining = abs(position - target)
+                stopped = not any(moving.values())
+                progress = sign * (position - start)
+                progressed = not four_way_yaw or progress > 0
+                remaining_forward = sign * (target - position)
+                if (stopped and four_way_yaw and progress >= self.YAW_PARTIAL_MIN_PROGRESS
+                        and self.TOLERANCE < remaining_forward <= self.YAW_STALL_TOLERANCE):
+                    still_reads = still_reads + 1 if position == previous_position else 1
+                else:
+                    still_reads = 0
+                previous_position = position
+                if stopped and progressed and (remaining <= self.TOLERANCE or still_reads >= self.YAW_STILL_READS):
                     self.state = "IDLE"
                     return self.status()
+        position = pose[axis] if pose is not None else None
+        active_axes = [joint for joint, is_moving in moving.items() if is_moving]
+        print(f"微调超时：方向={direction} 关节={axis} 目标={target} 实测={position} 运动中={active_axes}", flush=True)
         self.stop()
-        raise Rejected("微调超时，已尝试停止并锁定")
+        if position is None:
+            detail = "未收到位置反馈"
+        elif four_way_yaw and sign * (position - start) <= 0:
+            detail = f"底座未朝目标移动，距目标仍差 {abs(position - target)} 刻度"
+        elif abs(position - target) > self.TOLERANCE:
+            detail = f"距目标仍差 {abs(position - target)} 刻度"
+        else:
+            detail = "位置已接近目标，但控制板未报告停稳"
+        raise Rejected(f"微调超时：{detail}，已停止并锁定")
 
 
 def main():
@@ -298,6 +472,14 @@ def main():
                 return self.respond(403, {"message": "控制服务认证失败"})
             if not post and self.path == "/status":
                 return self.respond(200, control.live_status())
+            if not post and self.path == "/diagnostics/yaw":
+                try:
+                    return self.respond(200, control.yaw_diagnostics())
+                except Rejected as error:
+                    return self.respond(409, {"message": str(error)})
+                except Exception as error:
+                    print(f"底座只读诊断失败：{error}", flush=True)
+                    return self.respond(503, {"message": "未能读取底座诊断寄存器"})
             if not post or self.path not in ("/arm", "/move", "/stop", "/release"):
                 return self.respond(404, {"message": "未知控制操作"})
             try:
@@ -309,7 +491,7 @@ def main():
                     if not isinstance(body, dict):
                         raise Rejected("移动请求格式无效")
                     result = (control.release_torque(body.get("supported")) if self.path == "/release"
-                        else control.move(body.get("direction"), body.get("step")))
+                        else control.move(body.get("direction"), body.get("step"), body.get("revision"), body.get("frameCapturedAt")))
                 else:
                     result = (control.arm_at_neutral if self.path == "/arm" else control.stop)()
             except Rejected as error:

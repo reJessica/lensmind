@@ -18,7 +18,7 @@
 
 `wristCamera` 提供腕部 USB 摄像头的配置名称，空字符串沿用普通取景。配置后，浏览器仅使用指定设备的媒体流供预览、分析与拍照。
 
-当 `LENSMIND_DEVICE_BACKEND=so101` 时，状态返回 `mode: "SO101"`，状态值为 `UNARMED`、`IDLE`、`MOVING`、`STOPPING`、`STOPPED` 或 `FAULT`。校准核验和腕部设备配置完成后，本地页面通过 `POST /api/device/arm` 申请接管，控制端核验当前姿态接近采样中立位并确认舵机保持力。移动只接受 `{"direction":"LEFT","step":1,"source":"voice"}` 或 `RIGHT`。一步为 6 个编码器刻度。控制端拒绝超出示范区间、未接管或正在移动时提交的请求。停止保持当前位置并锁定语音移动。仿真接口调用兼容原字段。
+当 `LENSMIND_DEVICE_BACKEND=so101` 时，状态返回 `mode: "SO101"`，状态值为 `UNARMED`、`IDLE`、`MOVING`、`STOPPING`、`STOPPED` 或 `FAULT`。校准核验和腕部设备配置完成后，本地页面通过 `POST /api/device/arm` 申请接管，控制端核验当前姿态接近采样中立位，上扭矩后再次核验姿态、运动状态和保持力。若已上扭矩但姿态核验失败，返回 409，保持语音锁定并保留保持力。托稳并确认停稳后可显式卸力。移动只接受 `{"direction":"LEFT","step":1,"source":"voice"}` 或 `RIGHT`。加载四向采样后，设备状态的 `directions` 还包含 `PITCH_UP`、`PITCH_DOWN`。俯仰使用腕部，偏离一轴时先回中立位附近再换轴。四向采样下底座左右单步最多为 18 个编码器刻度，接近采样边界时缩短最后一步。腕部俯仰单步为 6 个刻度。组合俯仰时底座使用两组补采与水平采样的共用范围。底座已沿目标方向移动至少 10 刻度、尚差 4 至 8 刻度且连续三次位置一致并确认停稳时，可用新画面继续构图。旧左右采样单步为 6 个刻度。停止或待接管时，torqueHeld 为逐轴读得的保持力状态，任一轴开启即为 true，读回失败为 null。torqueOwned 表示是否由当前桥接管。控制端拒绝超出示范区间、未接管或正在移动时提交的请求。停止保持当前位置并锁定语音移动。仿真接口调用兼容原字段。
 
 `STOPPED` 时，操作员可通过 `POST /api/device/arm` 明确恢复。仍由舵机稳定保持时，控制端核对当前位置、目标、扭矩和工作范围，只解除指令锁定。舵机卸力时，需托稳并确认采样中立位后按首次接管流程恢复。采样不稳返回 409，允许重试。
 
@@ -313,7 +313,11 @@ ASR 接收 16kHz、16bit、小端单声道 PCM WAV，0.1～15 秒，上传不超
 `POST /api/ai/analyze` 在原 `summary/observations/targets/steps/settings` 字段之外新增：
 
 - `feedback`：最多 160 字的自然语言反馈，前端显示并发送现有 TTS，不朗读 JSON。
-- `controlPlan: {fileName, downloadUrl, plan}`：本地已保存的调整计划，`plan` 是文件内容，字段与例子见 [机械臂计划对接](MOTION_PLAN_HANDOFF.md)。
+- `controlPlan: {fileName, downloadUrl, plan}`：本地已保存的调整计划。明确的左右机位微调可生成一步动作；要求根据人物位置判断方向时需当前取景。反馈会区分 `PROPOSED` 与 `NO_ACTION`。字段见 [机械臂计划对接](MOTION_PLAN_HANDOFF.md)。
+
+`POST /api/ai/control-plans/center` 由本机拍摄页发送本轮人物检测的 JPEG data URL、`frameId`、`frameCapturedAt`（Unix 毫秒）及人物中心在当前裁剪框中的归一化 `x`、`y`。超过 1500 毫秒的画面返回 409。接口返回同样的 `controlPlan`，附带检测帧编号和时间。生成单步计划，方向由画面相对目标的偏差和设备已开放方向决定。可选 composition 为 center、left 或 right。仅在 SO-101 已启用时生成的视觉计划可由同一会话 POST /api/ai/control-plans/{id}/execute 一次性执行。实机复核停止状态、动作版本、帧时效及工作范围。成功后返回 device 和更新后的 controlPlan，状态为 EXECUTED。
+
+摄影模型已连接时，POST /api/ai/framing-intent 接收 connectionId、prompt、当前未镜像的 scene，以及至多八个人物的编号和归一化检测框（id、x、y、width、height）。返回 resolved 及识别成功时的 personId、composition。前端随后按同一人物的最新画面生成并执行单步计划。
 
 `GET /api/ai/control-plans/{planId}` 下载 UTF-8 JSON，响应为 `application/json`、`Content-Disposition: attachment`、`Cache-Control: no-store`。仅原浏览器会话可下载且仅允许本机来源，未知或其他会话的计划返回 404，外部来源 403。文件持久化目录默认 `data/control-plans`，可用 `lensmind.ai.control-plan-dir` 修改。路径与文件名由后端生成，不接受模型指定路径。写入失败返回 500，模型格式或动作参数无效返回 502。
 

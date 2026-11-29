@@ -486,7 +486,7 @@ export function startVision(video, getTarget, onReading) {
       if (analysis) {
         lastReadingAt = timestamp;
         failureReported = false;
-        onReading(analysis);
+        onReading({ ...analysis, sceneJpeg: jpeg });
       }
     } catch (error) {
       if (running && !failureReported) {

@@ -62,6 +62,14 @@ public class DeviceController {
         return so101.releaseTorque();
     }
 
+    public DeviceStatus executeVisualStep(String direction, int step, String revision, long captured) {
+        if (!(device instanceof So101DeviceGateway so101)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前设备未开放自动构图执行");
+        }
+        requireVerifiedCalibration();
+        return so101.movePlanned(direction, step, revision, captured);
+    }
+
     private void requireVerifiedCalibration() {
         var status = calibration.status();
         if (!"VERIFIED".equals(status.phase()) || status.wristCamera().isBlank()) {

@@ -12,8 +12,8 @@ const PHOTO_SUFFIX = /的?(?:照片|人像照?|照)$/;
 const REFERENCES = /人物(\d+|[一二两三四五六七八九])号?|第(\d+|[一二两三四五六七八九])个人|(\d+|[一二两三四五六七八九])号人物/g;
 
 // Whisper 可能返回繁体；仅归一化项目控制词，保留界面中的原始转写。
-export const normalizeCommandText = text => text.replace(/[請攝鏡頭機幫張開來從裡這個縮擴轉動聽語畫構圖體後復儲刪別繼續]/g,
-  char => ({ 請: '请', 攝: '摄', 鏡: '镜', 頭: '头', 機: '机', 幫: '帮', 張: '张', 開: '开', 來: '来', 從: '从', 裡: '里', 這: '这', 個: '个', 縮: '缩', 擴: '扩', 轉: '转', 動: '动', 聽: '听', 語: '语', 畫: '画', 構: '构', 圖: '图', 體: '体', 後: '后', 復: '复', 儲: '储', 刪: '删', 別: '别', 繼: '继', 續: '续' })[char] || char);
+export const normalizeCommandText = text => text.replace(/[點讓請攝鏡頭機幫張開來從裡這個縮擴轉動聽語畫構圖體後復儲刪別繼續]/g,
+  char => ({ 點: '点', 讓: '让', 請: '请', 攝: '摄', 鏡: '镜', 頭: '头', 機: '机', 幫: '帮', 張: '张', 開: '开', 來: '来', 從: '从', 裡: '里', 這: '这', 個: '个', 縮: '缩', 擴: '扩', 轉: '转', 動: '动', 聽: '听', 語: '语', 畫: '画', 構: '构', 圖: '图', 體: '体', 後: '后', 復: '复', 儲: '储', 刪: '删', 別: '别', 繼: '继', 續: '续' })[char] || char);
 const normalize = text => normalizeCommandText(text).trim().replace(/[，。！？!?,.\s]/g, '');
 const SHUTTER = /^(?:(?:请|现在|开始|帮我|给我|来|准备好(?:了)?|好(?:了)?))*?(?:拍摄|拍照|拍(?:一)?张(?:照片)?|拍吧|开拍)(?:吧|了)?$/;
 
@@ -166,8 +166,38 @@ function parseCompositionCommand(text, depthMovement) {
   if (SHUTTER.test(value) || /拍照|拍一张|拍张|来一张/.test(value)) return { type: 'CAPTURE' };
   return clarify('请试试“居中的半身照”“放大一点”“相机向左一点”或“拍照”。');
 }
+export function spokenPitchDirection(text) {
+  if (/[?？]/.test(text)) return null;
+  const command = normalizeCommandText(text).replace(/[。！!，,\s]/g, '');
+  const match = command.match(/^(?:请你|请|帮我)?(?:让|把)?(?:相机|镜头|机械臂)(?:(抬头|低头)|(?:向|往|朝)(上|下)(?:转|微转|倾斜)?)(?:一点|一下)?$/);
+  if (!match) return null;
+  return match[1] === '抬头' || match[2] === '上' ? 'PITCH_UP' : 'PITCH_DOWN';
+}
+
+export function spokenPitchThenYaw(text) {
+  if (/[?？]/.test(text)) return null;
+  const parts = normalize(text).replace(/^先/, '').split(/然后|再/);
+  if (parts.length !== 2) return null;
+  const pitch = spokenPitchDirection(parts[0]);
+  const yaw = spokenYawDirection(parts[1]) || spokenYawDirection('镜头' + parts[1]);
+  return pitch && yaw ? [pitch, yaw] : null;
+}
+
+// A framing goal may omit a direction. An explicit direction still uses the motion command path.
+export function cameraCenterTarget(text) {
+  const value = normalize(text);
+  if (/[?？]|不要|不用|别|如果|怎么|如何|能不能/.test(text)) return null;
+  const match = value.match(/^(?:请你|请|帮我)?(?:(?:用|移动|调整)(?:相机|镜头|机位|机械臂))?(?:让|把|将)?(?:人物(\d+)?号?|第(\d+)个人|(我|被摄者))(?:在画面[里中]?)?(?:(?:放|移|调)(?:到|至)(?:画面)?的?(?:中间|中央)|(?:处于|在)?(?:画面)?(?:中间|中央|居中))$/);
+  const third = value.match(/^(?:请你|请|帮我)?(?:(?:用|移动|调整)(?:相机|镜头|机位|机械臂))?(?:让|把|将)?(?:人物(\d+)?号?|第(\d+)个人|我|被摄者)(?:放到|移到|调到|放在|在)?(?:画面)?(左|右)三分(?:线|处)?$/);
+  if (!match && !third) return null;
+  const target = match ?? third;
+  const number = target[1] ?? target[2];
+  return { id: number === undefined ? null : Number(number),
+    ...(third && { composition: third[3] === '左' ? 'left' : 'right' }) };
+}
+
 export function spokenYawDirection(text) {
-  const command = text.trim().replace(/[。！!，,]/g, '').replace(/\s/g, '');
-  const match = command.match(/^(?:请)?(?:相机|镜头|机械臂)(?:向|往)?(左|右)(?:转|微转)(?:一点|一下)?$/);
+  const command = normalizeCommandText(text).trim().replace(/[。！!，,\s]/g, '');
+  const match = command.match(/^(?:请你|请|帮我)?(?:把|让)?(?:相机|镜头|机械臂)(?:向|往)?(左|右)(?:转|微转)(?:一点|一下)?(?:来?(?:让|把)我(?:放到画面中间|移到画面中间|在画面(?:里|中)?居中|居中)|来?拍(?:摄)?我居中的画面)?$/);
   return match ? (match[1] === '左' ? 'LEFT' : 'RIGHT') : null;
 }

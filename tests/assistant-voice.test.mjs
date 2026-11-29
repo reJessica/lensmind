@@ -46,6 +46,7 @@ test('摄影助手独立朗读文字回答，失败不关闭后续播报，关�
   let attempts = 0, played = 0, fail = false, lastAudio, movementRequests = 0, deviceState = 'IDLE', offline = false, holdSpeech = false, releaseSpeech, ttsSignal;
   const statusPolls = [];
   const ttsTexts = [];
+  const analysisRequests = [];
   const response = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
   Object.assign(globalThis, {
     document: doc, window: win, location: { hash: '#studio' },
@@ -60,11 +61,13 @@ test('摄影助手独立朗读文字回答，失败不关闭后续播报，关�
       if (path === '/api/device/status') return offline ? response({ message: '控制服务未连接' }, 503) : response({ connected: true, mode: 'MOCK', state: deviceState, x: 0, y: 0 });
       if (path === '/api/device/move') { movementRequests++; return response({ connected: true, mode: 'MOCK', state: 'IDLE' }); }
       if (path === '/api/ai/analyze') {
-        const motion = JSON.parse(options.body).prompt === '相机向左一点';
+        const request = JSON.parse(options.body);
+        analysisRequests.push(request);
+        const motion = ['相机向左一点', '移动相机让人物2居中'].includes(request.prompt);
         return response({ summary: '内部分析摘要，不应作为播报内容。', feedback: motion ? '已生成向左微调计划，等待控制端执行。' : '可以使用柔和的侧光。',
           steps: [], observations: [], targets: [], settings: null,
           controlPlan: { fileName: 'lensmind-plan-test.json', downloadUrl: '/api/ai/control-plans/test',
-            plan: { schemaVersion: 'lensmind.motion.v1', executed: false, actions: motion ? [{ type: 'MOVE', direction: 'LEFT', step: 1 }] : [] } } });
+            plan: { schemaVersion: 'lensmind.motion.v1', status: motion ? 'PROPOSED' : 'NO_ACTION', executed: false, actions: motion ? [{ type: 'MOVE', direction: 'LEFT', step: 1 }] : [] } } });
       }
       if (path === '/api/ai/speech/tts') {
         attempts++; ttsTexts.push(JSON.parse(options.body).text);
@@ -114,6 +117,12 @@ test('摄影助手独立朗读文字回答，失败不关闭后续播报，关�
     assert.equal(get('ai-plan-json').textContent.includes('feedback'), false, '控制 JSON 不混入播报文本');
     assert.equal(ttsTexts.at(-1), '已生成向左微调计划，等待控制端执行。');
     assert.equal(get('ai-plan-download').href, '/api/ai/control-plans/test');
+    assert.match(get('ai-plan-status').textContent, /已生成，尚未执行/);
+    await ask('移动相机让人物2居中');
+    assert.equal(analysisRequests.at(-1).scene, 'data:image/jpeg;base64,TEST');
+    assert.equal(movementRequests, 0, '视觉计划不直接执行');
+    await ask('灯光应该怎么布置？');
+    assert.match(get('ai-plan-status').textContent, /无动作/);
     get('settings-delay').value = '0';
     get('settings-delay').dispatchEvent(new Event('change'));
     assert.equal(get('capture-button').disabled, false, `人物检测加载时快门可用：${get('capture-hint').textContent} / ${get('camera-status').textContent}`);
@@ -127,22 +136,24 @@ test('摄影助手独立朗读文字回答，失败不关闭后续播报，关�
     deviceState = 'MOVING';
     await ask('拍摄');
     assert.equal(get('gallery-count').textContent, '02', '控制端运动状态仍应拦截');
+    const playedBeforeDisconnection = played;
     deviceState = 'IDLE'; offline = true; holdSpeech = true;
     await ask();
     assert.equal(get('voice-status').textContent, '正在合成语音…');
     await statusPolls[0](); await settle();
     assert.equal(ttsSignal.aborted, false, '控制服务断连不能取消正在合成的回答');
     releaseSpeech(); await settle();
-    assert.equal(played, 6, '设备断连时云端晚到音频仍应播放');
+    assert.equal(played, playedBeforeDisconnection + 1, '设备断连时云端晚到音频仍应播放');
     lastAudio.onended();
     offline = false; holdSpeech = false; deviceState = 'STOPPED';
     await statusPolls[0](); await settle();
     await ask();
-    assert.equal(played, 7, '机械臂停止锁定不应禁止后续主动提问的朗读');
+    assert.equal(played, playedBeforeDisconnection + 2, '机械臂停止锁定不应禁止后续主动提问的朗读');
+    const attemptsBeforeLeaving = attempts;
     globalThis.location.hash = '#gallery';
     win.dispatchEvent(new Event('hashchange'));
     await ask();
-    assert.equal(attempts, 8, '离开拍摄页不发起新播报');
+    assert.equal(attempts, attemptsBeforeLeaving, '离开拍摄页不发起新播报');
   } finally {
     win.dispatchEvent(new Event('pagehide'));
     await settle();

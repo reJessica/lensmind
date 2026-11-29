@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -34,6 +35,14 @@ class AiController {
     private final AiModelClient client;
     private final ObjectMapper mapper;
     private final MotionPlanStore plans;
+    private static final long MAX_PLAN_FRAME_AGE_MS = 1500;
+    private static final double CENTER_TOLERANCE = 0.06;
+    @Value("${lensmind.device.backend:mock}")
+    private String deviceBackend = "mock";
+    @Autowired(required = false)
+    private com.example.lensmind.control.DeviceGateway deviceGateway;
+    @Autowired(required = false)
+    private com.example.lensmind.api.DeviceController deviceController;
 
     private record Connected(String id, AiModelClient.Connection model) {}
 
@@ -102,11 +111,137 @@ class AiController {
         if (plans == null) return success(result);
         var document = plans.save(request.getSession().getId(), prompt, scene, result.actions());
         var reply = new java.util.LinkedHashMap<String, Object>();
-        reply.put("summary", result.summary()); reply.put("feedback", result.feedback());
+        String feedback = result.feedback();
+        if (!document.plan().actions().isEmpty()) {
+            feedback = "已生成一步机位调整计划，尚未执行。";
+        } else if (MotionPlanStore.motionRequested(prompt)) {
+            feedback = scene == null && MotionPlanStore.needsSceneForMotion(prompt)
+                    ? "未生成机械臂动作。请等腕部取景就绪，再要求相机调整人物位置。"
+                    : "未生成机械臂动作。要按画面调整，请说明想拍谁、希望人物在画面哪里。";
+        } else if (!result.actions().isEmpty() || feedback.contains("等待控制端")
+                || feedback.matches("(?s).*已生成.{0,30}(?:计划|动作).*")) {
+            feedback = "未生成机械臂动作。要按画面调整，请说明想拍谁、希望人物在画面哪里。";
+        }
+        reply.put("summary", result.summary()); reply.put("feedback", feedback);
         reply.put("observations", result.observations()); reply.put("targets", result.targets());
         reply.put("steps", result.steps()); reply.put("settings", result.settings());
         reply.put("controlPlan", document);
         return success(reply);
+    }
+
+    @PostMapping("/framing-intent")
+    ResponseEntity<?> resolveFraming(HttpServletRequest request) {
+        requireLocal(request);
+        Connected connection = connected(request);
+        if (connection == null) throw new AiException(409, "尚未连接摄影模型，请到设置重新连接。");
+        JsonNode input = body(request, MAX_IMAGE_LENGTH + 10_000);
+        if (!connection.id().equals(field(input, "connectionId"))) throw new AiException(409, "摄影模型连接已变更。");
+        String prompt = field(input, "prompt").strip();
+        if (prompt.isBlank() || prompt.length() > 500) throw new AiException(400, "请提供 500 字以内的构图需求。");
+        if (CommandPolicy.normalize(prompt).matches("(?s).*(停止|停下|急停|不要|不用|不必|不许|别动|如果|假设|假如).*")) return success(Map.of("resolved", false));
+        String scene = validateImage(field(input, "scene"));
+        var items = input.path("people");
+        if (!items.isArray() || items.size() < 1 || items.size() > 8) throw new AiException(400, "当前取景中没有可用的人物编号。");
+        var people = new java.util.ArrayList<AiModelClient.VisiblePerson>();
+        var ids = new java.util.HashSet<Integer>();
+        for (var item : items) {
+            var id = item.path("id");
+            if (!id.isIntegralNumber() || !id.canConvertToInt() || id.asInt() < 1 || !ids.add(id.asInt())) {
+                throw new AiException(400, "人物编号无效。");
+            }
+            double x = frameRatio(item.path("x"));
+            double y = frameRatio(item.path("y"));
+            double width = frameRatio(item.path("width"));
+            double height = frameRatio(item.path("height"));
+            if (width == 0 || height == 0 || x + width > 1.00001 || y + height > 1.00001) {
+                throw new AiException(400, "人物框超出当前取景。");
+            }
+            people.add(new AiModelClient.VisiblePerson(id.asInt(), x, y, width, height));
+        }
+        var intent = client.framingIntent(connection.model(), prompt, scene, people);
+        if (connected(request) != connection) throw new AiException(409, "模型会话已变化，丢弃本次构图结果。");
+        if (intent == null) return success(Map.of("resolved", false));
+        return success(Map.of("resolved", true, "personId", intent.personId(), "composition", intent.composition()));
+    }
+
+    private static double frameRatio(JsonNode value) {
+        if (!value.isNumber() || !(value.asDouble() >= 0 && value.asDouble() <= 1)) {
+            throw new AiException(400, "人物框坐标无效。");
+        }
+        return value.asDouble();
+    }
+
+    @PostMapping("/control-plans/center")
+    ResponseEntity<?> centerPlan(HttpServletRequest request) {
+        requireLocal(request);
+        JsonNode input = body(request, MAX_IMAGE_LENGTH + 1024);
+        String scene = validateImage(field(input, "scene"));
+        var frameId = input.path("frameId");
+        var timestamp = input.path("frameCapturedAt");
+        var x = input.path("x");
+        var y = input.path("y");
+        if (!frameId.isIntegralNumber() || frameId.asLong() < 1 || !timestamp.isIntegralNumber()
+                || !x.isNumber() || !y.isNumber()
+                || !(x.asDouble() >= 0 && x.asDouble() <= 1 && y.asDouble() >= 0 && y.asDouble() <= 1)) {
+            throw new AiException(400, "缺少有效的人物位置或取景帧信息。");
+        }
+        long now = System.currentTimeMillis();
+        long captured = timestamp.asLong();
+        if (captured < now - MAX_PLAN_FRAME_AGE_MS || captured > now) {
+            throw new AiException(409, "取景已过期，请等人物检测更新后再试。");
+        }
+        String composition = field(input, "composition");
+        double target = switch (composition) {
+            case "", "center" -> .5;
+            case "left" -> 1.0 / 3;
+            case "right" -> 2.0 / 3;
+            default -> throw new AiException(400, "不支持的构图位置。");
+        };
+        double horizontal = x.asDouble() - target;
+        double vertical = y.asDouble() - 0.5;
+        boolean needsHorizontal = Math.abs(horizontal) > CENTER_TOLERANCE;
+        boolean needsVertical = Math.abs(vertical) > CENTER_TOLERANCE;
+        boolean realCamera = "so101".equals(deviceBackend);
+        boolean canPitch = "mujoco".equals(deviceBackend);
+        String revision = null;
+        if (realCamera && deviceGateway != null) {
+            var device = deviceGateway.status();
+            if (!device.connected()) throw new AiException(409, "实机状态异常，暂停生成机位计划。");
+            if ("IDLE".equals(device.state()) && Boolean.TRUE.equals(device.torqueHeld())) revision = device.motionRevision();
+            canPitch = device.directions() != null && device.directions().contains("PITCH_UP")
+                    && device.directions().contains("PITCH_DOWN");
+        }
+        String direction = null;
+        if (canPitch && needsVertical && (realCamera || Math.abs(vertical) > Math.abs(horizontal))) {
+            direction = vertical < 0 ? "PITCH_UP" : "PITCH_DOWN";
+        } else if (needsHorizontal) {
+            // The mounted wrist camera shifts the image opposite to the simulator for a yaw command.
+            boolean moveLeft = realCamera ? horizontal > 0 : horizontal < 0;
+            direction = moveLeft ? "LEFT" : "RIGHT";
+        }
+        String feedback = direction != null ? "已按当前取景生成一步机位调整计划，尚未执行。"
+                : needsVertical ? "人物已水平居中，当前设备暂未开放俯仰调整。"
+                : "人物已到达所需构图位置，无需调整机位。";
+        var plan = plans.saveVisual(request.getSession().getId(), scene, frameId.asLong(), captured, direction, revision);
+        return success(Map.of("feedback", feedback, "summary", feedback, "steps", java.util.List.of(),
+                "observations", java.util.List.of(), "targets", java.util.List.of(), "controlPlan", plan));
+    }
+
+    @PostMapping("/control-plans/{id}/execute")
+    ResponseEntity<?> executeCenterPlan(@PathVariable String id, HttpServletRequest request) {
+        requireLocal(request);
+        if (plans == null || deviceController == null || request.getSession(false) == null
+                || !id.matches("[a-f0-9-]{36}")) {
+            throw new AiException(404, "未找到本次会话的机械臂计划。");
+        }
+        var execution = plans.claim(request.getSession(false).getId(), id);
+        var action = execution.plan().actions().get(0);
+        var device = deviceController.executeVisualStep(action.direction(), action.step(), execution.revision(),
+                execution.plan().frameCapturedAt());
+        if (!device.connected() || !"IDLE".equals(device.state()) || !Boolean.TRUE.equals(device.torqueHeld())) {
+            throw new AiException(409, "未确认实机已完成微调，自动构图已中断。");
+        }
+        return success(Map.of("device", device, "controlPlan", plans.markExecuted(id, execution)));
     }
 
     @GetMapping("/control-plans/{id}") ResponseEntity<byte[]> downloadPlan(@PathVariable String id, HttpServletRequest request) {
