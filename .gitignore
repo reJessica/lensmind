@@ -59,3 +59,7 @@ config/so101-calibration.local.json
 
 # Generated model motion proposals (no photos, prompts or credentials)
 /data/control-plans/
+
+# Local course report and presentation materials
+/docs/report/
+/docs/preview.png

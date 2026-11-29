@@ -1,10 +1,8 @@
 # 灵眸 LensMind
 
-多模态交互智能摄影系统，课程项目最终版。系统把实时视觉、本地语音识别、大模型摄影建议、语音播报与设备控制整合到同一个 Web 工作台，支持取景、构图指导、拍摄、裁剪和下载。
+多模态交互智能摄影系统，面向室内人像拍摄。系统把实时视觉、本地语音识别、大模型摄影建议、语音播报与设备控制整合到同一个 Web 工作台，支持取景、构图指导、拍摄、裁剪和下载。
 
 前端使用原生 HTML、CSS 和 JavaScript，由 Spring Boot 提供页面和接口。视觉与 ASR 在本机运行；LLM 和默认 TTS 通过后端调用 API。
-
-![灵眸 LensMind 首页](docs/report/screenshots/01-home.jpg)
 
 ## 功能与使用流程
 
@@ -40,9 +38,11 @@
 | 浏览器 | 推荐 Chrome 或 Edge，通过 localhost 或 HTTPS 使用摄像头和麦克风 |
 | 可选开发工具 | Node.js 20+，仅用于前端测试；应用无需前端构建或数据库 |
 
-克隆项目后，从仓库根目录下载权重：
+克隆项目并下载必要模型权重：
 
 ```bash
+git clone https://github.com/reJessica/lensmind.git
+cd lensmind
 git lfs install
 git lfs pull
 ```
@@ -92,8 +92,6 @@ java -jar target/lensmind-0.0.1-SNAPSHOT.jar
 ASR 固定本地，不提供云端或浏览器切换。TTS 默认保持 Gemini；设置页保留备用模型及手选播报方式，失败不自动切换。
 
 设置页按「取景与拍摄」「模型连接」「语音与播报」「SO-101 机械臂」「服务状态」五类组织；语音设置再分播报体验、麦克风与识别、播报服务。
-
-界面示例：[模型连接](docs/report/screenshots/03-model-settings.jpg) · [本地 ASR](docs/report/screenshots/04-local-asr.jpg)。
 
 - **模型连接**：选择默认汇云方案，填写对应 API Key，点击「测试并连接」。`/v1/models` 是模型列表地址，调用基础地址填写 `/v1`。连接测试会发送测试图片并计入调用次数。其他预设包括百炼、致远一号及自定义 OpenAI 兼容接口。
 - **播报服务**：选择 UniAPI 和默认 Gemini TTS，填写 UniAPI Key，点击「保存语音配置」；无需百炼账号或 Workspace ID。若已在本机配置 `lensmind.uniapi-key`，此处可留空。保存不调用模型，点击「试听播报」才生成音频。
@@ -161,7 +159,7 @@ $env:LENSMIND_DEVICE_BACKEND = 'mujoco'
 
 停止会锁定后续移动，舵机仍保持姿态；卸力前用稳固支撑物托住机械臂，在设置页选择「结束操控并卸力」。重新接管需再次确认中立位。校准、采样、Token 和本机连接配置不提交仓库。自定义控制桥端口时，同时修改 `--listen` 和 `LENSMIND_SO101_BRIDGE_PORT`。
 
-## 项目结构与分工
+## 项目结构
 
 ```text
 src/main/java/com/example/lensmind/
@@ -178,16 +176,10 @@ asr/           本地流式 ASR 服务与固定依赖
 simulation/    SO-101 MuJoCo 服务
 scripts/       模型准备、验证、实机校准与控制工具
 config/        本机配置示例
-docs/          接口、交接、工程笔记和验证材料
+docs/          接口、安装、设备与模型接入文档
 ```
 
-| 成员 | 分工 |
-| --- | --- |
-| 刘丫 · 网络空间安全 · 研一 | 组长；模型选型与调试、后端模型接入、本地 ASR 与 TTS 联调、反馈及控制 JSON 双输出 |
-| 黄薪毓 · 材料科学与工程 · 研一 | 前端与整体体验；实时取景、语音文字入口、构图拍摄、裁剪下载和页面联调 |
-| 翟艺涵 · 材料科学与工程 · 博一 | 摄像头与机械臂仿真连接；模拟帧、MuJoCo 机位控制、停止及状态反馈、设备接口联调 |
-
-## 测试与课程材料
+## 测试与复现
 
 ```bash
 ./mvnw verify
@@ -196,10 +188,6 @@ node --test tests/frontend.test.mjs tests/assistant-voice.test.mjs
 ```
 
 Windows 的 ASR 测试解释器为 `.\.venv-asr\Scripts\python.exe`。CI 使用 Java 17、Node.js 22、Python 3.12，执行 Java 打包测试、前端测试和 ASR 假模型协议测试；不下载 ASR 权重或调用付费模型。
-
-[综合作业工程笔记 Word](docs/report/灵眸LensMind_综合作业工程笔记.docx) 与 [PDF](docs/report/灵眸LensMind_综合作业工程笔记.pdf) 按课程模板七部分整理需求与创意、方案对比、系统架构、实施过程、测试和失败分析、AI 与资源来源、成员贡献及课程体会，并配合界面图片说明使用流程。工程笔记、界面图和验证附件记录 `8035c19` 课程材料快照；当前 main 新增的四向控制与自动构图见上文和 API 文档。[截图与来源](docs/report/screenshots/README.md) 保存首页、静态取景示例及模型、ASR 设置界面。
-
-[验证记录与复现方法](docs/report/validation/README.md) 保存 24 条固定中文指令及原始结果、历史 Java/前端测试摘要；[分场景统计](docs/report/validation/template-test-summary.json) 记录正常、歧义、否定、目标缺失和返回数据异常校验的样本量、通过率与耗时。规则匹配、协议单元测试和实际设备响应按各自范围记录。
 
 预训练模型来源、版本和许可见 [视觉模型清单](models/README.md) 及 [ASR 权重来源](models/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30/SOURCE.md)。测试人像来源见 [图片署名](docs/samples/ATTRIBUTION.md)。首页人物图来自 TOONHUB，字体许可随 `static/assets/` 保留。
 
@@ -213,6 +201,7 @@ Windows 的 ASR 测试解释器为 `.\.venv-asr\Scripts\python.exe`。CI 使用 
 
 | 日期 | 更新人 | 修改范围 | 更新内容 | 验证情况 |
 | --- | --- | --- | --- | --- |
+| 2026-11-30 | 刘丫（AI 辅助：Codex） | 工程交付范围整理 | 仓库保留源码、必要资源、依赖、配置示例、测试与接口/硬件连接说明；工程笔记、报告附件和展示截图改为仅本机保存，并加入忽略规则；README 聚焦安装、启动和复现。 | 核对 Git 跟踪范围、保留文件哈希、源码资源依赖与相对链接；纯文档与索引调整，未重跑代码测试，未调用模型或设备。 |
 | 2026-11-30 | 刘丫（AI 辅助：Codex） | 课程材料归档与 main 整合 | 整理 README、工程笔记 Word/PDF、4 张界面图及验证附件用于 main 提交；合入远端四向控制与视觉构图更新，保留双方记录，注明报告快照版本。 | 文件完整性、文档链接与提交范围核对通过；整合后 60 项前端测试通过。未运行 Java 测试、未调用模型或操作设备。 |
 | 2026-11-29 | 刘丫（AI 辅助：Codex） | 最终版说明与界面展示 | 按最终实现重整 README，集中说明安装启动、固定模型、设置分类、参考图指导、设备接入、测试与成员分工；工程笔记补充界面图片和说明。 | 已核对正文与源码配置、文档链接及历史记录保留；4 张界面图已嵌入，Word/PDF 共 13 页已重新渲染检查；保留第 15 组和原有正文。纯文档修改，未重跑代码测试、未调用模型或执行设备动作。 |
 | 2026-11-29 | 刘丫（AI 辅助：Codex） | 同步最新 main | 将当前 main 从 e95ebb3 快进至 8035c19，拉取参考图拍摄引导和设置页分类调整；整合双方 README 更新记录，保留本地工程笔记与验证附件。 | 核对本地文件哈希、远端提交一致性、冲突标记和差异空白；58 项前端测试通过；未运行 Java 测试，未调用模型或设备。 |
