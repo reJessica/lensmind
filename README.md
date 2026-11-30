@@ -22,7 +22,7 @@
 4. **调整与拍摄**：在画面中拖动、缩放裁剪框，或使用机位微调。说「拍摄」或按快门，按 0、3、5 秒设置拍照。
 5. **选片与导出**：点击「完成拍摄」进入选片页，查看原片、修改裁剪，分别下载原片和成片。
 
-| 功能 | 最终版本实现 |
+| 功能 | 功能说明 |
 | --- | --- |
 | 实时取景与视觉 | 摄像头预览；SSD MobileNet 人物检测、YuNet 头部定位、MediaPipe Pose 姿态关键点；人物编号与独立九宫格目标 |
 | 构图与裁剪 | 居中、左右三分和任意九宫格组合；半身、全身参考；原比例、1:1、4:3、3:4、16:9、9:16；拖框、缩放、预览与撤销 |
@@ -112,7 +112,7 @@ ASR 固定本地，不提供云端或浏览器切换。TTS 默认保持 Gemini�
 
 模型连接后的文字和语音转写由后端发送给所选 LLM；分析当前画面发送裁剪快照，生成参考图方案发送所选参考图。麦克风音频留在本地 ASR，云端 TTS 接收待朗读文本。云端调用共享每进程默认 50 次尝试、并发 2，无自动重试；LLM 与 TTS 分别计次，本地 ASR 不占次数。通过 `LENSMIND_MAX_LIVE_CALLS` 调整后需重启后端，费用以服务商账单为准。
 
-工作台使用设置页激活的摄影与语音会话；旧版 `/api/ai/command`、`/api/ai/vision`、`/api/ai/asr`、`/api/ai/tts` 保留兼容，默认 `MOCK`。旧模式不改变工作台主动启用的云端会话。接口、固定预设与排错见 [API 文档](docs/API.md)、[模型接入](docs/MODEL_HANDOFF.md)、[模型预设](docs/MODEL_PRESETS.md)。
+接口与模型配置说明见 [API 文档](docs/API.md)、[模型接入](docs/MODEL_HANDOFF.md)、[模型预设](docs/MODEL_PRESETS.md)。
 
 ## 参考图与机械臂计划
 
@@ -200,9 +200,3 @@ node --test tests/frontend.test.mjs tests/assistant-voice.test.mjs
 Windows 的 ASR 测试解释器为 `.\.venv-asr\Scripts\python.exe`。CI 使用 Java 17、Node.js 22、Python 3.12，执行 Java 打包测试、前端测试和 ASR 假模型协议测试；不下载 ASR 权重或调用付费模型。
 
 预训练模型来源、版本和许可见 [视觉模型清单](models/README.md) 及 [ASR 权重来源](models/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30/SOURCE.md)。测试人像来源见 [图片署名](docs/samples/ATTRIBUTION.md)。首页人物图来自 TOONHUB，字体许可随 `static/assets/` 保留。
-
-## 团队协作
-
-组长个人开发分支为 `ya.liu`，组员使用各自已有分支，`main` 用于整合。修改前阅读 [AGENT.md](AGENT.md) 和 [协作说明](docs/CONTRIBUTING.md)，AI 自动发现入口为 [AGENTS.md](AGENTS.md)。功能、配置或启动方式变化时同步 README 正文；作者、修改内容和验证情况记录在 Git 提交或 PR 中。提交、推送和合并按当前任务授权执行。
-
-历史在 2026 年 11 月 30 日清理后，已有克隆请先将未提交修改备份到仓库外，再重新克隆并切换到各自同名分支。不要合并或推送旧分支历史，以免恢复已经移除的材料。
